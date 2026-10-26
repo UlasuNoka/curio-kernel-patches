@@ -1,0 +1,148 @@
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index 9b4a183..ad07579 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -2221,6 +2221,14 @@ endmenu
+ 
+ menu "CPU Power Management"
+ 
++config MODULE_BLOCKLIST
++	string "Built-in kernel module blocklist for normal boot"
++	default ""
++	help
++	  Comma-separated list of kernel module names to block during
++	  normal Android boot. Automatically bypassed in recovery and
++	  non-standard boot modes.
++
+ source "drivers/cpuidle/Kconfig"
+ 
+ source "drivers/cpufreq/Kconfig"
+diff --git a/kernel/module.c b/kernel/module.c
+index a2502e9..de20754 100644
+--- a/kernel/module.c
++++ b/kernel/module.c
+@@ -71,6 +71,80 @@
+ #define ARCH_SHF_SMALL 0
+ #endif
+ 
++#ifndef __GENKSYMS__
++#include <linux/bootconfig.h>
++#endif
++
++DEFINE_STATIC_KEY_FALSE(module_blocklist_key);
++
++static bool __init cmdline_has_kv(const char *key, const char *val)
++{
++	size_t klen = strlen(key);
++	size_t vlen = strlen(val);
++	const char *p = saved_command_line;
++
++	if (!p)
++		return false;
++
++	while ((p = strstr(p, key)) != NULL) {
++		if ((p == saved_command_line || p[-1] == ' ' || p[-1] == '\t') &&
++		    p[klen] == '=') {
++			const char *v = p + klen + 1;
++			size_t len = strcspn(v, " \t\n");
++
++			if (len == vlen && !strncmp(v, val, vlen))
++				return true;
++		}
++		p += klen;
++	}
++	return false;
++}
++
++static bool __init boot_kv_matches(const char *key, const char *val)
++{
++	const char *xval = xbc_find_value(key, NULL);
++
++	if (xval && !strcmp(xval, val))
++		return true;
++	return cmdline_has_kv(key, val);
++}
++
++static bool __init is_normal_boot(void)
++{
++	if (boot_kv_matches("androidboot.mode", "recovery") ||
++	    boot_kv_matches("androidboot.mode", "charger") ||
++	    boot_kv_matches("androidboot.mode", "fastboot") ||
++	    boot_kv_matches("androidboot.mode", "ffbm") ||
++	    boot_kv_matches("oplusboot.mode", "recovery") ||
++	    boot_kv_matches("oplusboot.mode", "charger") ||
++	    boot_kv_matches("oplusboot.mode", "factory"))
++		return false;
++
++	if (boot_kv_matches("androidboot.mode", "normal") ||
++	    boot_kv_matches("androidboot.mode", "reboot") ||
++	    boot_kv_matches("oplusboot.mode", "normal") ||
++	    boot_kv_matches("oplusboot.mode", "reboot") ||
++	    boot_kv_matches("androidboot.force_normal_boot", "1"))
++		return true;
++
++	return false;
++}
++
++static int __init init_module_blocklist(void)
++{
++	if (CONFIG_MODULE_BLOCKLIST[0] == '\0')
++		return 0;
++
++	if (is_normal_boot()) {
++		static_branch_enable(&module_blocklist_key);
++		pr_info("module_blocklist: active for normal boot\n");
++	} else {
++		pr_info("module_blocklist: bypassed for non-standard boot\n");
++	}
++	return 0;
++}
++early_initcall(init_module_blocklist);
++
+ /*
+  * Modules' sections will be aligned on page boundaries
+  * to ensure complete separation of code and data, but
+@@ -3591,23 +3665,39 @@ int __weak module_frob_arch_sections(Elf_Ehdr *hdr,
+ 
+ /* module_blacklist is a comma-separated list of module names */
+ static char *module_blacklist;
+-static bool blacklisted(const char *module_name)
++
++static bool module_in_csv_list(const char *list, const char *name,
++			       size_t name_len)
+ {
+ 	const char *p;
+ 	size_t len;
+ 
+-	if (!module_blacklist)
++	if (!list || !*list)
+ 		return false;
+ 
+-	for (p = module_blacklist; *p; p += len) {
++	for (p = list; *p; p += len) {
+ 		len = strcspn(p, ",");
+-		if (strlen(module_name) == len && !memcmp(module_name, p, len))
++		if (len == name_len && !memcmp(name, p, len))
+ 			return true;
+ 		if (p[len] == ',')
+ 			len++;
+ 	}
+ 	return false;
+ }
++
++static bool blacklisted(const char *module_name)
++{
++	size_t len = strlen(module_name);
++
++	if (module_in_csv_list(module_blacklist, module_name, len))
++		return true;
++
++	if (static_branch_likely(&module_blocklist_key) &&
++	    module_in_csv_list(CONFIG_MODULE_BLOCKLIST, module_name, len))
++		return true;
++
++	return false;
++}
+ core_param(module_blacklist, module_blacklist, charp, 0400);
+ 
+ static struct module *layout_and_allocate(struct load_info *info, int flags)
